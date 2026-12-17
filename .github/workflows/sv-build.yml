@@ -1,0 +1,113 @@
+# SV Build (SuperViewer/mdex fork): a ccextractor binary for the mdex-server
+# Docker image, for x64 and arm64. CCExtractor itself is unchanged; this
+# workflow only builds it the way the image's Dockerfile used to, so the
+# image downloads the result instead of compiling it (Rust, clang and GPAC
+# stay out of the image build). Upstream's own workflows are untouched.
+#
+# Built inside debian:bookworm, the image's Debian, so the binary links the
+# same Tesseract and Leptonica libraries the image installs (tesseract-ocr).
+# GPAC is built as a static library and linked in: bookworm has no libgpac
+# package, and static keeps the image to the one binary.
+# On an sv-* tag, publishes ccextractor-amd64.tar.xz, ccextractor-arm64.tar.xz
+# and SHA256SUMS. Free on GitHub's runners because the fork is public.
+name: SV Build
+
+on:
+  push:
+    tags: ['sv-*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GPAC_VERSION: v2.4.0
+  # CCExtractor says rustc 1.87 or newer, but its locked crates (time 0.3.47)
+  # need 1.88, and bookworm has 1.63; 1.97.0 is what this tag was
+  # test-built with (Dec 16).
+  RUST_VERSION: 1.97.0
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: debian:bookworm
+    steps:
+    - name: Build tools
+      run: |
+        apt-get update
+        apt-get install -y --no-install-recommends \
+          build-essential cmake git curl ca-certificates pkg-config zlib1g-dev \
+          clang libclang-dev libtesseract-dev libleptonica-dev xz-utils
+    - uses: actions/checkout@v4
+    - name: GPAC (static library)
+      # The same feature list as the image's old gpac stage: everything
+      # CCExtractor doesn't use is left out, so the static library needs only
+      # libm and zlib.
+      run: |
+        git clone --depth 1 --branch "$GPAC_VERSION" https://github.com/gpac/gpac /tmp/gpac
+        cd /tmp/gpac
+        no_libs=""
+        for lib in opensvc openhevc platinum freetype ssl jpeg openjpeg png mad \
+          a52 xvid faad ffmpeg freenect vorbis theora nghttp2 oss dvb4linux alsa \
+          pulseaudio jack directfb hid lzma tinygl ogg sdl caption mpeghdec \
+          libcaca; do no_libs="$no_libs --use-$lib=no"; done
+        ./configure --prefix=/usr/local --static-bin $no_libs
+        make -j"$(nproc)" lib
+        make install-lib
+        sed -i 's|^Libs:.*|Libs: -L${libdir} -lgpac_static -lm -lz|' \
+          /usr/local/lib/pkgconfig/gpac.pc
+    - name: Rust
+      run: |
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+          | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+    - name: CCExtractor
+      # PNG_ARM_NEON_OPT=0: the bundled libpng turns on its ARM NEON code on
+      # any arm64 machine, but CMakeLists.txt adds the NEON sources only on
+      # ARM Macs, so the arm64 Linux link fails without it. NEON only speeds
+      # up writing PNG files; OCR passes images to Tesseract in memory.
+      run: |
+        cmake -S src -B build -DWITH_OCR=ON -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_C_FLAGS=-DPNG_ARM_NEON_OPT=0
+        cmake --build build -j"$(nproc)"
+        strip build/ccextractor
+        ./build/ccextractor --version | head -3
+    - name: Package
+      # Both licences go with the binary (CCExtractor GPL-2.0, GPAC LGPL-2.1).
+      run: |
+        mkdir -p out/ccextractor
+        cp build/ccextractor out/ccextractor/
+        cp LICENSE.txt out/ccextractor/LICENSE-ccextractor.txt
+        cp /tmp/gpac/COPYING out/ccextractor/LICENSE-gpac.txt
+        tar -C out -cJf ccextractor-${{ matrix.arch }}.tar.xz ccextractor
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ccextractor-${{ matrix.arch }}
+        path: ccextractor-${{ matrix.arch }}.tar.xz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        path: dl
+        merge-multiple: true
+    - name: Checksums
+      run: cd dl && sha256sum *.tar.xz > SHA256SUMS && cat SHA256SUMS
+    - name: Publish the release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+          --title "$GITHUB_REF_NAME" \
+          --notes "CCExtractor v0.96.6, unchanged, with OCR and static GPAC $GPAC_VERSION, built on Debian bookworm for the mdex-server image. Source: upstream tag v0.96.6 plus .github/workflows/sv-build.yml." \
+          dl/*
